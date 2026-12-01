@@ -2,11 +2,12 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <esp_mac.h>
 
 // ============================================================
 //  CONFIG: Set to `true` on ONE puck (Host), `false` on others
 // ============================================================
-#define IS_HOST true
+#define IS_HOST false
 
 // Pins (safe on both Seeed XIAO ESP32-S3 and XIAO ESP32-C3)
 constexpr uint8_t PIN_BUTTON = D3;
@@ -513,7 +514,14 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   esp_wifi_set_channel(ESP_NOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
-  WiFi.macAddress(myMac);
+  esp_err_t macResult = esp_read_mac(myMac, ESP_MAC_WIFI_STA);
+
+  if (macResult != ESP_OK) {
+    Serial.printf("ERROR: Could not read MAC address (%d)\n", macResult);
+    while (true) {
+      delay(1000);
+    }
+  }
 
   Serial.printf("Booting TurnPuck (%s) MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
                 IS_HOST ? "HOST" : "NODE",
