@@ -2,46 +2,49 @@
 
 Wireless, battery-powered tabletop buttons for board game nights. Slap your button to end your turn—the next player's puck lights up and plays a gentle chime.
 
-Built with **Seeed Studio XIAO ESP32-S3** (or C3) and **ESP-NOW**, so there's **no Wi-Fi router, no phone app, and no hardcoded MAC addresses**. Just turn on 2 to 8 pucks at any table, tap them in turn order, and play.
+Built with **Seeed Studio XIAO ESP32-S3** and **ESP-NOW**—no Wi-Fi router, no phone app, no hardcoded MAC addresses, and **100% identical firmware on every puck**.
 
 ---
 
 ## ✨ Features
 
-- **Zero-config wireless (ESP-NOW):** Works at any house with <5ms latency—no Wi-Fi credentials required.
-- **Tap-to-Order setup:** Turn on the pucks, tap them in clockwise (or custom) turn order, and start playing in 5 seconds. Re-order turns between rounds anytime.
-- **Undo accidental presses:** Double-tap within 5 seconds of ending your turn to pull it back.
-- **Pass for the round:** Long-press to sit out the rest of the round (great for *Terraforming Mars*, *Ark Nova*, *Brass*, etc.). Automatically resets when everyone passes.
-- **Tactile & unobtrusive:** Smooth breathing LED glow + gentle musical chimes on a passive piezo buzzer.
-- **Single firmware:** Flash the exact same sketch to every puck—just set `IS_HOST true` on one puck.
+- **Zero-config wireless (ESP-NOW):** Works at any house with <5 ms latency.
+- **Any puck can be Host:** Flash the exact same code to every puck—whichever puck starts setup becomes Host.
+- **Tap-to-Order setup:** Tap pucks in clockwise (or custom) turn order for 2–8 players. Re-order turns between rounds anytime.
+- **One-button Power On/Off:** Uses ESP32-S3 Deep Sleep with hold-to-wake (prevents bag bumps), group shutoff, and 30-minute auto-sleep.
+- **Unlimited turn recall (Undo):** Double-tap to pull your turn back if you ended it early.
+- **Pass for the round:** Long-press (with live confirmation beep) to sit out the rest of a round; auto-resets when everyone passes.
 
 ---
 
 ## 🎮 Controls & LED Guide
 
-### Setup (Setting the Turn Order)
-1. **Power on all pucks** — the Host boots directly into **Setup Mode** (all pucks blink fast).
-2. **Tap each puck in turn order** (2–8 players) — each puck plays a rising chime and turns **solid ON** once registered.
-3. **Hold the Host puck for 1.5s** and release — the game starts and Player 1's puck glows & chimes.
+### Power & Setup
+1. **Wake up:** Hold the button **0.8s** until it chimes. *(Brief bumps in a bag go straight back to sleep.)*
+2. **Start Turn-Order Setup:** Hold **any** puck **1.2s** (plays a beep) → all pucks enter Setup Mode and blink fast.
+3. **Set Turn Order:** Players tap their pucks in turn order (each plays a rising chime and turns **solid ON**).
+4. **Start Game:** Hold the Host puck **1.2s** (confirmation beep) and release → Player 1's puck glows & chimes.
 
 ### During Gameplay
 
 | Action | Who | Result |
 |---|---|---|
 | **Short press** | Active player | Ends turn → next player glows & chimes |
-| **Double-tap** *(within 5s)* | Previous player | **Undo** — pulls the turn back |
-| **Hold 1.5s** | Active player | **Pass for the round** (auto-resets when all pass) |
-| **Hold 3.5s** | Host puck | Re-enter **Setup Mode** to set a new turn order |
+| **Double-tap** | Previous player | **Recall turn (Undo)** — no time limit |
+| **Hold 1.2s** *(beep)* | Active player | **Pass for the round** (auto-resets when all pass) |
+| **Hold 3.0s** *(2-note beep)* | Any puck | Become Host & re-enter **Setup Mode** |
+| **Hold 5.0s** *(chime)* | Any puck | **Power off all pucks** (Deep Sleep) |
 
-### LED States
+### LED Patterns
 
 | Pattern | Meaning |
 |---|---|
+| Slow blink | Awake, waiting for any puck to start Setup |
 | Fast blink | Setup mode — waiting to be tapped |
 | Solid ON | Setup mode — registered in turn order |
 | Smooth breathing glow | **Your turn!** |
-| Dim double-pulse every 3s | Passed for this round |
-| Off | Waiting for your turn |
+| Dim double-pulse (every 3s) | Passed for this round |
+| Off | Waiting for turn (or asleep) |
 
 ---
 
@@ -49,93 +52,47 @@ Built with **Seeed Studio XIAO ESP32-S3** (or C3) and **ESP-NOW**, so there's **
 
 | Qty | Component | Notes |
 |---|---|---|
-| 1 | **Seeed Studio XIAO ESP32-S3** *(or ESP32-C3)* | Built-in LiPo charger + USB-C; includes snap-on Wi-Fi antenna |
-| 1 | **60mm LED Arcade Button** | Red, Green, Yellow, Blue (or any color) |
-| 1 | **5mm 3V LED** *(white or matching color)* | Replaces the stock 12V LED module inside the arcade button |
-| 1 | **Passive Piezo Buzzer (3–5V)** | *Passive* (not active) so it can play soft musical tones |
-| 1 | **47Ω–100Ω Resistor** | LED current limiter (~100Ω for Red/Yellow, ~47Ω for Blue/Green/White) |
+| 1 | **Seeed Studio XIAO ESP32-S3** | Built-in USB-C Li-ion charger + included snap-on Wi-Fi antenna |
+| 1 | **60mm LED Arcade Button** | Red, Green, Yellow, Blue |
+| 1 | **5mm 3V LED** | Replaces the stock 12V LED bulb inside the arcade button |
+| 1 | **Passive Piezo Buzzer (3–5V)** | *Passive* so it plays soft musical chimes |
+| 1 | **47Ω–100Ω Resistor** | LED resistor (~100Ω Red/Yellow, ~47Ω Blue/Green/White) |
 | 1 | **100Ω Resistor** | Series resistor for the passive buzzer |
-| 1 | **SPST Rocker Switch** *(for battery build)* | Disconnects battery between game nights |
-| 1 | **3.7V LiPo Battery (800–1200mAh)** *(for battery build)* | ~7–10 hours of continuous play |
-| — | 26AWG silicone wire, heat shrink, 3D-printed enclosure | Add rubber feet + washers for nice tabletop weight |
+| 1 | **Keeppower 1S1P 16340 (700 mAh)** | 3.7V Li-ion with **built-in PCB protection** & pre-attached wires |
+| — | 26AWG silicone wire, heat shrink, magnets, 3D-printed housing | Magnetic lid enclosure |
 
-> **⚠️ 60mm Arcade Button LED Note:** Most 60mm dome arcade buttons ship with a **12V** LED module inside, which will be very dim or completely dark on 3.3V GPIO (especially Blue and Green). Twist out the bulb holder and swap in a standard 3V 5mm LED + resistor.
+> **⚠️ 60mm Arcade Button LED Note:** Standard 60mm arcade buttons ship with a **12V** LED module, which is very dim or dark on 3.3V GPIO (especially Blue/Green). Twist out the bulb holder and replace it with a 3V 5mm LED + resistor.
 
 ---
 
-## 🔌 Wiring Diagram
+## 🔌 Wiring (Identical on All Pucks)
 
-The pinout (`D3`, `D4`, `D5`) is identical on both **XIAO ESP32-S3** and **XIAO ESP32-C3**.
-
-| Component | Pin / Leg | XIAO Pin |
+| Component | Connection | XIAO ESP32-S3 Pin |
 |---|---|---|
-| Arcade Button (microswitch) | `NO` / `COM` | `D3` and `GND` |
-| Button LED (3V) | `+` (Anode) via 47–100Ω / `-` (Cathode) | `D4` and `GND` |
+| Arcade Button (microswitch) | `NO` / `COM` | `D3` (GPIO4 / RTC wake) and `GND` |
+| Button LED (3V) | `+` via 47–100Ω / `-` | `D4` and `GND` |
 | Passive Buzzer | `+` via 100Ω / `-` | `D5` and `GND` |
-| External Wi-Fi Antenna | u.FL connector | Snap onto XIAO *(required for range!)* |
+| Protected 1S Li-ion Battery | Red (`+`) / Black (`-`) | Underside **`BAT+`** and **`BAT-`** pads |
+| Wi-Fi Antenna | u.FL connector | Snap onto XIAO *(required for range!)* |
 
-```text
-                Seeed Studio XIAO ESP32-S3 (or C3)
-               ┌──────────────────────────────────┐
-               │             [USB-C]              │
-               │ D0                           5V  │
-               │ D1                          GND  ├───┬───────┬───────┐
-               │ D2                         3V3   │   │       │       │
-   Button ─────┤ D3                          D10  │   │       │       │
-               │                                  │   │       │       │
-   [47-100Ω]───┤ D4                           D9  │   │       │       │
-       │       │                                  │   │       │       │
-     (LED)     │                                  │   │       │       │
-       └───────┼──────────────────────────────────┼───┘       │       │
-               │                                  │           │       │
-    [100Ω]─────┤ D5                           D8  │           │       │
-       │       │                                  │           │       │
-   (Buzzer)────┼──────────────────────────────────┼───────────┘       │
-               │ D6                           D7  │                   │
-               └──────────────────────────────────┘                   │
-   Button other leg ──────────────────────────────────────────────────┘
-```
-
-### Battery & Power Switch (Underside Pads)
-- **LiPo Black (`-`)** → **`BAT-`** pad on the bottom of the XIAO
-- **LiPo Red (`+`)** → **Rocker Switch** → **`BAT+`** pad on the bottom of the XIAO
-- Leave the switch **ON** while plugged into USB-C to recharge via the XIAO's built-in charger.
+### Charging
+Plug any **5V USB-C cable** into the XIAO to recharge the battery (put the puck into Deep Sleep first for best charging speed).
 
 ---
 
-## 🚀 Getting Started (Flashing Firmware)
+## 🚀 Flashing Firmware (Arduino IDE)
 
-1. Install **Arduino IDE** and add the ESP32 board manager URL under *File → Preferences*:
+1. In *File → Preferences*, add to *Additional Boards Manager URLs*:
    ```text
    https://espressif.github.io/arduino-esp32/package_esp32_index.json
    ```
-2. Install **esp32 by Espressif Systems** via *Tools → Board → Boards Manager*.
-3. Select your board: *Tools → Board → esp32 → **XIAO_ESP32S3*** (or `XIAO_ESP32C3`).
-4. *(Optional for serial debugging)* Enable *Tools → **USB CDC On Boot** → **Enabled***.
-5. Open `turn_puck.ino`:
-   - For **Puck #1 (Host)**, set:
-     ```cpp
-     #define IS_HOST true
-     ```
-     and upload.
-   - For **Pucks #2–#4 (Nodes)**, change it to:
-     ```cpp
-     #define IS_HOST false
-     ```
-     and upload to each remaining board.
-6. Snap the included Wi-Fi antennas onto every XIAO, power them on, and tap in your turn order!
-
----
-
-## 🗺️ Roadmap / Ideas
-
-- [ ] 3D-printed puck enclosure STL files
-- [ ] Battery voltage divider + low-battery warning blink on boot
-- [ ] Optional idle-turn nudge (faster pulse after X minutes)
-- [ ] Optional Host Wi-Fi AP web dashboard for turn-time stats
+2. Install **esp32 by Espressif Systems** via Boards Manager.
+3. Select **Tools → Board → esp32 → `XIAO_ESP32S3`**.
+4. *(Optional for Serial Monitor)* Enable **Tools → USB CDC On Boot → Enabled**.
+5. Flash `turn_puck.ino` to every puck—no per-puck edits needed!
 
 ---
 
 ## 📄 License
 
-This project is open source under the [MIT License](LICENSE).
+Open source under the [MIT License](LICENSE).
