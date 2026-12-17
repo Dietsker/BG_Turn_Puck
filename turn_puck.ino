@@ -1,14 +1,24 @@
 #include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_mac.h>
 #include <driver/rtc_io.h>
 
-// Pins (Seeed Studio XIAO ESP32-S3: D3 = GPIO4, RTC-capable for deep sleep wake)
-constexpr uint8_t PIN_BUTTON = D3;
-constexpr uint8_t PIN_LED    = D4;
-constexpr uint8_t PIN_BUZZER = D5;
+// Pins (Seeed Studio XIAO ESP32-S3)
+constexpr uint8_t PIN_BUTTON   = D3; // GPIO4 (RTC wake-capable)
+constexpr uint8_t PIN_LED      = D4;
+constexpr uint8_t PIN_BUZZER   = D5;
+constexpr uint8_t PIN_OLED_SDA = D8;
+constexpr uint8_t PIN_OLED_SCL = D9;
+
+// OLED (128x64, top 16px yellow / bottom 48px blue, SSD1315 compatible)
+constexpr uint8_t OLED_ADDR = 0x3C;
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+bool oledOk = false;
 
 // Protocol
 constexpr uint8_t  ESP_NOW_CHANNEL = 1;
@@ -18,11 +28,12 @@ constexpr uint8_t  MAX_PLAYERS     = 8;
 // Timings (ms)
 constexpr uint32_t WAKE_HOLD_MS   = 800;
 constexpr uint32_t DEBOUNCE_MS    = 45;
-constexpr uint32_t PASS_HOLD_MS   = 1200; // Start game (Host) / Pass round (Active) / Claim Host (Wait)
-constexpr uint32_t RESET_HOLD_MS  = 3000; // Any puck: become Host & reset turn order
-constexpr uint32_t SLEEP_HOLD_MS  = 5000; // Any puck: power off all pucks
-constexpr uint32_t DOUBLE_TAP_MS  = 450;  // Recall turn (no time limit after turn end)
+constexpr uint32_t PASS_HOLD_MS   = 1200; // Claim Host / Start Game / Pass Round
+constexpr uint32_t RESET_HOLD_MS  = 3000; // Become Host & Reset Turn Order
+constexpr uint32_t SLEEP_HOLD_MS  = 5000; // Power Off All Pucks
+constexpr uint32_t DOUBLE_TAP_MS  = 450;  // Recall turn (no time limit)
 constexpr uint32_t HEARTBEAT_MS   = 2000;
+constexpr uint32_t DISPLAY_MS     = 100;  // 10 FPS OLED refresh
 constexpr uint32_t AUTO_SLEEP_MS  = 30UL * 60UL * 1000UL;
 
 const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -62,13 +73,17 @@ struct __attribute__((packed)) SleepPacket {
   uint8_t  msgType;
 };
 
-// State
+// State & Timers
 uint8_t     myMac[6] = {0};
 bool        isHost = false;
 StatePacket state = {};
 uint32_t    lastSeqSeen = 0;
 uint32_t    myEventCounter = 1;
 uint32_t    lastActivityMs = 0;
+uint32_t    lastDisplayMs = 0;
+
+uint32_t    turnStartMs = 0;     // When the current active turn started
+uint32_t    myTotalTurnMs = 0;   // Accumulated time on MY turns this game
 
 // Host tracking
 int8_t   prevActiveIndex = -1;
@@ -102,6 +117,11 @@ bool isMyTurn() {
          macEquals(state.players[state.activeIndex], myMac);
 }
 
+void formatTime(uint32_t ms, char *buf, size_t len) {
+  uint32_t s = ms / 1000;
+  snprintf(buf, len, "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
+}
+
 // ---- Sound ----
 void playNote(uint16_t freq, uint16_t durMs, uint16_t gapMs = 20) {
   tone(PIN_BUZZER, freq, durMs);
@@ -133,11 +153,26 @@ void playChime(uint8_t chimeType, int8_t myIdx) {
 void enterDeepSleep(bool withChime) {
   analogWrite(PIN_LED, 0);
   digitalWrite(PIN_LED, LOW);
+  if (oledOk) {
+    display.clearDisplay();
+    if (withChime) {
+      display.setTextSize(2);
+      display.setTextColor(SSD1306_WHITE);
+      display.setCursor(10, 26);
+      display.print("SLEEPING");
+    }
+    display.display();
+  }
   if (withChime) playSleepChime();
 
-  // Wait for button release so we don't wake immediately
   while (digitalRead(PIN_BUTTON) == LOW) delay(10);
   delay(120);
+
+  if (oledOk) {
+    display.clearDisplay();
+    display.display();
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+  }
 
   esp_now_deinit();
   WiFi.mode(WIFI_OFF);
@@ -147,7 +182,7 @@ void enterDeepSleep(bool withChime) {
   rtc_gpio_set_direction(wakePin, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pullup_en(wakePin);
   rtc_gpio_pulldown_dis(wakePin);
-  esp_sleep_enable_ext0_wakeup(wakePin, 0); // Wake on LOW
+  esp_sleep_enable_ext0_wakeup(wakePin, 0);
   esp_deep_sleep_start();
 }
 
@@ -176,18 +211,35 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len) {
   portEXIT_CRITICAL(&rxMux);
 }
 
-// ---- State Sync ----
+// ---- State Sync & Turn Timers ----
 void applyState(const StatePacket &incoming) {
-  // Step down if another puck took over as Host
-  if (isHost && !macEquals(incoming.hostMac, myMac)) {
-    isHost = false;
-  }
+  uint32_t now = millis();
+  if (isHost && !macEquals(incoming.hostMac, myMac)) isHost = false;
+
+  bool wasPlaying = (state.mode == MODE_PLAYING);
+  bool wasMyTurn  = isMyTurn();
+  int8_t oldActive = state.activeIndex;
   bool isNew = (incoming.seq != lastSeqSeen) || !macEquals(incoming.hostMac, state.hostMac);
+
   state = incoming;
+
+  // Track turn & total timers
+  if (state.mode == MODE_SETUP) {
+    myTotalTurnMs = 0;
+    turnStartMs = now;
+  } else if (state.mode == MODE_PLAYING) {
+    if (!wasPlaying) {
+      myTotalTurnMs = 0;
+      turnStartMs = now;
+    } else if (state.activeIndex != oldActive) {
+      if (wasMyTurn) myTotalTurnMs += (now - turnStartMs);
+      turnStartMs = now;
+    }
+  }
 
   if (isNew) {
     lastSeqSeen = incoming.seq;
-    lastActivityMs = millis();
+    lastActivityMs = now;
     bool chimeForMe = macEquals(incoming.chimeTarget, myMac) ||
                       macEquals(incoming.chimeTarget, BROADCAST_MAC);
     if (chimeForMe && incoming.chimeType != CHIME_NONE) {
@@ -196,7 +248,7 @@ void applyState(const StatePacket &incoming) {
   }
 }
 
-// ---- Host Logic (any puck can run this!) ----
+// ---- Host Logic ----
 void broadcastState(const uint8_t *chimeTarget, uint8_t chimeType, bool bumpSeq) {
   state.magic = PACKET_MAGIC;
   state.msgType = MSG_STATE;
@@ -250,7 +302,6 @@ void hostHandleButtonEvent(const uint8_t *senderMac, uint8_t evt, uint32_t event
     if (lastEventIdByPlayer[idx] == eventId) return;
     lastEventIdByPlayer[idx] = eventId;
   }
-
   if (state.mode == MODE_SETUP) {
     if (evt == EVT_TAP && idx < 0 && state.playerCount < MAX_PLAYERS) {
       uint8_t newIdx = state.playerCount++;
@@ -260,7 +311,6 @@ void hostHandleButtonEvent(const uint8_t *senderMac, uint8_t evt, uint32_t event
     }
     return;
   }
-
   if (state.mode != MODE_PLAYING || idx < 0) return;
 
   if (evt == EVT_TAP && idx == state.activeIndex) {
@@ -283,7 +333,6 @@ void hostHandleButtonEvent(const uint8_t *senderMac, uint8_t evt, uint32_t event
       broadcastState(state.players[state.activeIndex], CHIME_YOUR_TURN, true);
     }
   } else if (evt == EVT_UNDO && idx == prevActiveIndex) {
-    // No time limit on recalling your turn
     state.activeIndex = prevActiveIndex;
     prevActiveIndex = -1;
     broadcastState(state.players[state.activeIndex], CHIME_UNDO, true);
@@ -302,12 +351,10 @@ void emitButtonEvent(uint8_t evt) {
     esp_now_send(BROADCAST_MAC, (uint8_t *)&pkt, sizeof(pkt));
   }
 }
-
-// ---- Button Handling (with live confirmation beeps while holding) ----
+// ---- Button Handling ----
 void updateButton() {
   uint32_t now = millis();
   bool raw = digitalRead(PIN_BUTTON);
-
   if (raw != btnRawLast) { btnDebounceMs = now; btnRawLast = raw; }
 
   if ((now - btnDebounceMs) >= DEBOUNCE_MS && raw != btnStable) {
@@ -333,31 +380,25 @@ void updateButton() {
           emitButtonEvent(EVT_PASS);
         }
       } else {
-        // Short press
         if (state.mode == MODE_SETUP) {
           emitButtonEvent(EVT_TAP);
         } else if (state.mode == MODE_PLAYING) {
           if (isMyTurn()) {
             playTick();
             emitButtonEvent(EVT_TAP);
+          } else if ((now - lastInactiveTapMs) <= DOUBLE_TAP_MS) {
+            lastInactiveTapMs = 0;
+            emitButtonEvent(EVT_UNDO);
           } else {
-            if ((now - lastInactiveTapMs) <= DOUBLE_TAP_MS) {
-              lastInactiveTapMs = 0;
-              emitButtonEvent(EVT_UNDO);
-            } else {
-              lastInactiveTapMs = now;
-            }
+            lastInactiveTapMs = now;
           }
         }
       }
     }
   }
 
-  // Live feedback while button is held down
   if (btnStable == LOW && !firedSleep) {
     uint32_t held = now - btnPressStartMs;
-
-    // 1.2s confirmation beep (Skip/Pass, Start Game, or Claim Host)
     if (!beepedPass && held >= PASS_HOLD_MS) {
       beepedPass = true;
       bool canShortHold = (state.mode == MODE_WAIT_HOST) ||
@@ -365,19 +406,119 @@ void updateButton() {
                           (state.mode == MODE_PLAYING && isMyTurn());
       if (canShortHold) playNote(660, 80, 0);
     }
-
-    // 3.0s confirmation beep (Become Host & Reset Turn Order)
     if (!beepedReset && held >= RESET_HOLD_MS && state.mode != MODE_WAIT_HOST) {
       beepedReset = true;
       playNote(523, 60); playNote(659, 60, 0);
     }
-
-    // 5.0s hold -> Power off ALL pucks
     if (held >= SLEEP_HOLD_MS) {
       firedSleep = true;
       broadcastSleepAll();
     }
   }
+}
+
+// ---- OLED Display (Top 16px Yellow = Player & Status, Bottom 48px Blue = Timers / Hold Bar) ----
+void updateDisplay() {
+  if (!oledOk) return;
+  uint32_t now = millis();
+  if (now - lastDisplayMs < DISPLAY_MS) return;
+  lastDisplayMs = now;
+
+  int8_t myIdx = findPlayerIndex(myMac);
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // === TOP YELLOW BAR (y = 0..15) ===
+  display.setTextSize(1);
+  char leftTxt[16] = "", rightTxt[16] = "";
+
+  if (state.mode == MODE_WAIT_HOST) {
+    strcpy(leftTxt, "TURNPUCK");
+    strcpy(rightTxt, "READY");
+  } else if (state.mode == MODE_SETUP) {
+    if (myIdx >= 0) snprintf(leftTxt, sizeof(leftTxt), "P%d%s", myIdx + 1, isHost ? "*" : "");
+    else strcpy(leftTxt, "SETUP");
+    strcpy(rightTxt, (myIdx >= 0) ? (isHost ? "HOLD:GO" : "JOINED") : "TAP IN");
+  } else {
+    if (myIdx >= 0) snprintf(leftTxt, sizeof(leftTxt), "P%d%s", myIdx + 1, isHost ? "*" : "");
+    else strcpy(leftTxt, "SPEC");
+
+    if (isMyTurn()) strcpy(rightTxt, "YOUR TURN");
+    else if (myIdx >= 0 && (state.passedMask & (1 << myIdx))) strcpy(rightTxt, "PASSED");
+    else snprintf(rightTxt, sizeof(rightTxt), "WAIT: P%d", state.activeIndex + 1);
+  }
+
+  display.setCursor(2, 4);
+  display.print(leftTxt);
+  int16_t rx = 126 - (int16_t)strlen(rightTxt) * 6;
+  display.setCursor(rx > 40 ? rx : 40, 4);
+  display.print(rightTxt);
+
+  // === BOTTOM BLUE AREA (y = 16..63) ===
+  uint32_t held = (btnStable == LOW) ? (now - btnPressStartMs) : 0;
+
+  if (held >= 250) {
+    // Live Hold Progress Bar
+    const char *label = "HOLD...";
+    const char *hint  = "";
+    if (held >= SLEEP_HOLD_MS) {
+      label = "POWER OFF";
+    } else if (held >= RESET_HOLD_MS && state.mode != MODE_WAIT_HOST) {
+      label = ">> RESET <<"; hint = "Keep holding: OFF";
+    } else if (held >= PASS_HOLD_MS) {
+      if (state.mode == MODE_WAIT_HOST) { label = ">> BE HOST <<"; hint = "Release to setup"; }
+      else if (state.mode == MODE_SETUP && isHost) { label = ">> START <<"; hint = "Keep: RESET / OFF"; }
+      else if (state.mode == MODE_PLAYING && isMyTurn()) { label = ">> PASS <<"; hint = "Keep: RESET / OFF"; }
+      else { label = "HOLD -> RESET"; hint = "Keep: OFF (5s)"; }
+    } else {
+      if (state.mode == MODE_WAIT_HOST) label = "HOLD -> HOST";
+      else if (state.mode == MODE_SETUP && isHost) label = "HOLD -> START";
+      else if (state.mode == MODE_PLAYING && isMyTurn()) label = "HOLD -> PASS";
+      else label = "HOLD -> RESET";
+    }
+
+    display.setTextSize(1);
+    display.setCursor(4, 21); display.print(label);
+    display.setCursor(4, 33); display.print(hint);
+
+    // Progress bar (0..5000ms) with threshold ticks at 1.2s and 3.0s
+    display.drawRect(4, 46, 120, 12, SSD1306_WHITE);
+    uint32_t fillW = (held >= SLEEP_HOLD_MS) ? 116 : (held * 116) / SLEEP_HOLD_MS;
+    if (fillW > 0) display.fillRect(6, 48, fillW, 8, SSD1306_WHITE);
+    display.drawFastVLine(4 + (PASS_HOLD_MS * 120) / SLEEP_HOLD_MS, 44, 16, SSD1306_WHITE);
+    display.drawFastVLine(4 + (RESET_HOLD_MS * 120) / SLEEP_HOLD_MS, 44, 16, SSD1306_WHITE);
+
+  } else if (state.mode == MODE_WAIT_HOST) {
+    display.setTextSize(1);
+    display.setCursor(10, 26); display.print("Hold any puck 1.2s");
+    display.setCursor(18, 40); display.print("to start setup");
+
+  } else if (state.mode == MODE_SETUP) {
+    display.setTextSize(2);
+    display.setCursor(8, 22);
+    display.printf("Players:%u", state.playerCount);
+    display.setTextSize(1);
+    display.setCursor(8, 48);
+    display.print(isHost ? "Hold 1.2s to start" : "Tap in turn order");
+
+  } else {
+    // Playing: Live Turn Timer (big) + My Total Time (bottom)
+    char turnBuf[10], totalBuf[10];
+    uint32_t curTurnMs = now - turnStartMs;
+    uint32_t myTotMs   = myTotalTurnMs + (isMyTurn() ? curTurnMs : 0);
+    formatTime(curTurnMs, turnBuf, sizeof(turnBuf));
+    formatTime(myTotMs, totalBuf, sizeof(totalBuf));
+
+    display.setTextSize(2);
+    display.setCursor(34, 22);
+    display.print(turnBuf);
+
+    display.setTextSize(1);
+    display.setCursor(16, 48);
+    display.printf("My Total: %s", totalBuf);
+  }
+
+  display.display();
 }
 
 // ---- LED Animations ----
@@ -387,7 +528,7 @@ void updateLed() {
   uint8_t b = 0;
 
   if (state.mode == MODE_WAIT_HOST) {
-    b = ((now / 700) % 2 == 0) ? 70 : 0; // Slow idle blink waiting for any puck to claim Host
+    b = ((now / 700) % 2 == 0) ? 70 : 0;
   } else if (state.mode == MODE_SETUP) {
     b = (myIdx >= 0) ? 140 : (((now / 220) % 2 == 0) ? 180 : 0);
   } else if (state.mode == MODE_PLAYING) {
@@ -444,7 +585,6 @@ void setup() {
   pinMode(PIN_BUZZER, OUTPUT);
   analogWrite(PIN_LED, 0);
 
-  // If woken from Deep Sleep, require 0.8s hold to ignore accidental bag bumps
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
     uint32_t t0 = millis();
     while (millis() - t0 < WAKE_HOLD_MS) {
@@ -453,21 +593,28 @@ void setup() {
     }
   }
 
+  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  oledOk = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR);
+  if (oledOk) {
+    display.clearDisplay();
+    display.setTextSize(2);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(16, 24);
+    display.print("TURNPUCK");
+    display.display();
+  }
+
   playWakeChime();
   analogWrite(PIN_LED, 150);
-  while (digitalRead(PIN_BUTTON) == LOW) delay(10); // Wait for release
+  while (digitalRead(PIN_BUTTON) == LOW) delay(10);
   delay(50);
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   esp_wifi_set_channel(ESP_NOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   if (esp_read_mac(myMac, ESP_MAC_WIFI_STA) != ESP_OK) {
-    Serial.println("ERROR: Could not read MAC");
     while (true) delay(1000);
   }
-
-  Serial.printf("Booting TurnPuck MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
-                myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5]);
 
   if (esp_now_init() != ESP_OK) {
     while (true) { analogWrite(PIN_LED, 255); delay(100); analogWrite(PIN_LED, 0); delay(100); }
@@ -481,6 +628,7 @@ void setup() {
   esp_now_add_peer(&peer);
 
   state.mode = MODE_WAIT_HOST;
+  turnStartMs = millis();
   lastActivityMs = millis();
 }
 
@@ -488,6 +636,7 @@ void loop() {
   processRxQueue();
   updateButton();
   updateLed();
+  updateDisplay();
 
   if (isHost && (millis() - lastHeartbeatMs >= HEARTBEAT_MS)) {
     broadcastState(BROADCAST_MAC, CHIME_NONE, false);
